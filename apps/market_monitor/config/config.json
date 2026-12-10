@@ -66,7 +66,7 @@
       "severity": "medium"
     },
     "trend_acceleration": {
-      "enabled": true,
+      "enabled": false,
       "windows": [
         "15m",
         "30m"
@@ -85,7 +85,7 @@
       "severity": "high"
     },
     "early_start": {
-      "enabled": true,
+      "enabled": false,
       "windows": [
         "5m",
         "15m",
@@ -113,7 +113,7 @@
       "severity": "medium"
     },
     "long_anomaly": {
-      "enabled": true,
+      "enabled": false,
       "windows": [
         "1h"
       ],
@@ -249,7 +249,7 @@
     "policy_state_file": "alert_policy_state.json",
     "factor_quality_file": "factor_quality.jsonl",
     "actionable_policy_shadow_file": "actionable_policy_shadow.jsonl",
-    "derivatives_shadow_enabled": true,
+    "derivatives_shadow_enabled": false,
     "derivatives_shadow_file": "derivatives_factor_shadow.jsonl",
     "derivatives_shadow_summary_file": "derivatives_shadow_readiness.json",
     "derivatives_shadow_state_file": "derivatives_shadow_state.json",
@@ -257,7 +257,7 @@
     "derivatives_shadow_review_min_days": 7.0,
     "derivatives_shadow_review_min_first_push_samples": 100,
     "derivatives_shadow_review_timezone": "Asia/Shanghai",
-    "position_pressure_shadow_enabled": true,
+    "position_pressure_shadow_enabled": false,
     "position_pressure_shadow_file": "position_pressure_shadow.jsonl",
     "position_pressure_summary_file": "position_pressure_readiness.json",
     "position_pressure_state_file": "position_pressure_state.json",
@@ -372,7 +372,7 @@
     "strong_direct_down_max_risk": 70.0,
     "strong_direct_down_max_change_pct": 8.0,
     "strong_direct_down_min_confirmations": 3,
-    "startup_alert_enabled": true,
+    "startup_alert_enabled": false,
     "startup_alert_min_score": 45.0,
     "startup_alert_min_confirmations": 3,
     "startup_suppress_after_primary_alert_enabled": true,
@@ -422,7 +422,7 @@
         "depth_levels": 20,
         "fetch_open_interest": true,
         "fetch_open_interest_hist": true,
-        "fetch_basis_history": true,
+        "fetch_basis_history": false,
         "fetch_funding": true,
         "fetch_long_short_ratio": false,
         "fetch_taker_buy_sell": true,
@@ -469,7 +469,7 @@
           }
         },
         "derivatives_history": {
-          "enabled": true,
+          "enabled": false,
           "history_file": "derivatives_shadow_history.json",
           "max_samples_per_symbol": 3000,
           "min_sample_interval_sec": 30,
@@ -524,7 +524,7 @@
           "global_liquidation_enabled": true,
           "liquidation_decision_enabled": false,
           "liquidation_history": {
-            "enabled": true,
+            "enabled": false,
             "state_file": "liquidation_v2_state.json",
             "event_file": "liquidation_v2_events.jsonl",
             "retention_sec": 7200,
@@ -568,7 +568,7 @@
         }
       },
       "smart_money": {
-        "enabled": true,
+        "enabled": false,
         "base_url": "https://www.binance.com",
         "timeout_sec": 3.0,
         "poll_interval_sec": 300,
@@ -589,10 +589,10 @@
         "save_interval_sec": 600.0
       },
       "position_pressure": {
-        "enabled": true,
+        "enabled": false,
         "policy_version": "position-pressure-v2-display-risk-holdout",
         "phase": "display",
-        "display_enabled": true,
+        "display_enabled": false,
         "display_states": [
           "active_squeeze",
           "exhaustion",
@@ -780,8 +780,17 @@
     "ring_overrides_silent_thread": true,
     "blocked_instrument_types": ["stock"],
     "silent_compact": true,
-    "escalation": {
+    "deliver_silent": false,
+    "muted_directions": ["down"],
+    "daily_cap_per_coin": 2,
+    "timezone_offset_hours": 8,
+    "chase_filter": {
       "enabled": true,
+      "shadow_only": false,
+      "max_move_pct": {"up": 12.0, "down": 0}
+    },
+    "escalation": {
+      "enabled": false,
       "min_move_pct": 15.0,
       "directions": ["up"]
     },
@@ -795,8 +804,8 @@
     },
     "legacy": {
       "up": {
-        "ring_types": ["strong_direct_alert", "actionable_alert", "startup_alert"],
-        "silent_types": ["risk_alert"],
+        "ring_types": ["strong_direct_alert"],
+        "silent_types": [],
         "windows": ["1m", "5m"]
       },
       "down": {
@@ -811,10 +820,11 @@
         "t1_max_speed_minutes": 0,
         "t1_slow_mode": "silent",
         "t2_low_weak_mode": "silent",
-        "t2_low_enabled": true,
+        "t2_low_enabled": false,
         "t2_low_min_vol5x": 2.0,
         "t2_low_ring_vol5x": 3.0,
         "t2_high_min_qv24": 0,
+        "t2_high_mode": "ring",
         "upgrade_mode": "drop"
       },
       "down": {

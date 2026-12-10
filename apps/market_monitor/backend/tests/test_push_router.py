@@ -461,15 +461,188 @@ class ConfigTests(unittest.TestCase):
         self.assertTrue(router.burst_enabled)
         self.assertEqual(router.burst_min_coins, 6)
         self.assertEqual(router.discovery["up"]["t1_max_speed_minutes"], 0)
-        self.assertTrue(router.escalation_enabled)
-        self.assertEqual(router.escalation_min_pct, 15.0)
-        self.assertEqual(router.escalation_directions, {"up"})
-        # Plan 1 (11-17): no follow-ups, no separate up upgrade push, silent pushes as one line.
-        self.assertTrue(router.silent_compact)
         self.assertEqual(router.discovery["up"]["upgrade_mode"], "drop")
-        self.assertEqual(router.discovery["down"]["upgrade_mode"], "silent")
         self.assertFalse(config.raw["discovery"]["followup_enabled"])
         self.assertFalse(config.raw["alert_strategy"]["extreme_fast_followup_enabled"])
+        # 2026-12 backtest cut: up core types only, ringing, at most 2 per coin a day, no chasing.
+        self.assertFalse(router.escalation_enabled)
+        self.assertFalse(router.deliver_silent)
+        self.assertEqual(router.muted_directions, {"down"})
+        self.assertEqual(router.daily_cap, 2)
+        self.assertTrue(router.chase_enabled)
+        self.assertFalse(router.chase_shadow_only)
+        self.assertEqual(router.chase_max_move, {"up": 12.0, "down": 0.0})
+        self.assertEqual(router.legacy["up"]["ring_types"], ["strong_direct_alert"])
+        self.assertEqual(router.legacy["up"]["silent_types"], [])
+        self.assertFalse(router.discovery["up"]["t2_low_enabled"])
+        self.assertEqual(router.discovery["up"]["t2_high_mode"], "ring")
+        rules = config.raw["rules"]
+        self.assertFalse(rules["early_start"]["enabled"])
+        self.assertFalse(rules["trend_acceleration"]["enabled"])
+        self.assertFalse(rules["long_anomaly"]["enabled"])
+        self.assertTrue(rules["short_breakout"]["enabled"])
+        self.assertFalse(config.raw["alert_strategy"]["startup_alert_enabled"])
+
+
+class PolicyFilterTests(unittest.TestCase):
+    """deliver_silent / muted_directions / daily_cap_per_coin / chase_filter / t2_high_mode."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.features = {}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _router(self, **settings) -> PushRouter:
+        router = PushRouter({"enabled": True, "runtime_dir": self.tmp.name, **settings})
+        router.feature_provider = lambda symbol, direction: dict(self.features)
+        return router
+
+    def _shadow_rows(self) -> list:
+        path = Path(self.tmp.name) / "push_router_shadow.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_silent_push_is_not_delivered_and_does_not_claim_the_thread(self) -> None:
+        router = self._router(deliver_silent=False)
+        held = router.route_legacy(symbol="AAAUSDT", direction="up", alert_type="risk_alert", window="1m")
+        self.assertFalse(held.send)
+        self.assertEqual(held.reason, "silent_suppressed:legacy_silent")
+        ring = router.route_legacy(symbol="AAAUSDT", direction="up", alert_type="strong_direct_alert", window="1m")
+        self.assertTrue(ring.send)
+        self.assertFalse(ring.silent)
+
+    def test_muted_direction_is_not_delivered(self) -> None:
+        router = self._router(muted_directions=["down"])
+        down = router.route_discovery(_row("AAAUSDT", "down", triggers=("T1",), runup=-6.0))
+        self.assertFalse(down.send)
+        self.assertEqual(down.reason, "direction_muted:t1_ring")
+        self.assertTrue(router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",))).send)
+
+    def test_daily_cap_counts_both_directions_and_release_gives_the_slot_back(self) -> None:
+        router = self._router(daily_cap_per_coin=2, thread_minutes=0)
+        first = router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",)))
+        second = router.route_discovery(_row("AAAUSDT", "down", triggers=("T1",)))
+        third = router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",)))
+        self.assertEqual([first.send, second.send, third.send], [True, True, False])
+        self.assertEqual(third.reason, "daily_cap:t1_ring")
+        self.assertTrue(router.route_discovery(_row("BBBUSDT", "up", triggers=("T1",))).send)
+        router.release(second)
+        self.assertTrue(router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",))).send)
+
+    def test_daily_cap_resets_on_the_next_local_day(self) -> None:
+        router = self._router(daily_cap_per_coin=1, thread_minutes=0)
+        # 1765382340 is 15:59:00 UTC, i.e. 23:59 in UTC+8; one minute later is the next local day.
+        with patch("time.time", return_value=1765382340.0):
+            self.assertTrue(router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",))).send)
+            self.assertFalse(router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",))).send)
+        with patch("time.time", return_value=1765382400.0):
+            self.assertTrue(router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",))).send)
+
+    def test_chase_filter_blocks_a_move_beyond_the_limit_and_records_it(self) -> None:
+        router = self._router(chase_filter={"enabled": True, "shadow_only": False, "max_move_pct": {"up": 12.0}})
+        self.features = {"ref_price_15m": 0.88}  # push price 1.0 -> +13.6% in 15 minutes
+        chased = router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",)))
+        self.assertFalse(chased.send)
+        self.assertEqual(chased.reason, "chase_filtered:t1_ring")
+        self.features = {"ref_price_15m": 0.95}  # +5.3%
+        ok = router.route_discovery(_row("BBBUSDT", "up", triggers=("T1",)))
+        self.assertTrue(ok.send)
+        rows = self._shadow_rows()
+        self.assertEqual(rows[0]["features"]["move15_pct"], 13.64)
+        self.assertTrue(rows[0]["features"]["chase_over_limit"])
+        self.assertEqual(rows[1]["features"]["move15_pct"], 5.26)
+        self.assertNotIn("ref_price_15m", rows[1]["features"])
+
+    def test_chase_filter_shadow_only_records_but_sends(self) -> None:
+        router = self._router(chase_filter={"enabled": True, "shadow_only": True, "max_move_pct": {"up": 12.0}})
+        self.features = {"ref_price_15m": 0.8}
+        route = router.route_discovery(_row("AAAUSDT", "up", triggers=("T1",)))
+        self.assertTrue(route.send)
+        self.assertTrue(self._shadow_rows()[0]["features"]["chase_over_limit"])
+
+    def test_chase_move_is_signed_by_direction_and_off_without_a_limit(self) -> None:
+        router = self._router()
+        self.features = {"ref_price_15m": 1.25}  # price fell 20% -> a 20% move for a down signal
+        route = router.route_discovery(_row("AAAUSDT", "down", triggers=("T1",), runup=-20.0))
+        self.assertTrue(route.send)
+        self.assertEqual(route.features["move15_pct"], 20.0)
+        self.assertIn("15分钟 -20.0%", router.decorate("title\n🔗 link", route))
+
+    def test_t2_high_mode(self) -> None:
+        ring = self._router(discovery={"up": {"t2_high_mode": "ring"}})
+        route = ring.route_discovery(_row("AAAUSDT", "up", runup=12.0))
+        self.assertEqual((route.send, route.silent, route.reason), (True, False, "t2_high_ring"))
+        drop = self._router(discovery={"up": {"t2_high_mode": "drop"}})
+        self.assertEqual(drop.route_discovery(_row("BBBUSDT", "up", runup=12.0)).reason, "t2_high_dropped")
+
+
+class RefPrice15mTests(unittest.TestCase):
+    """The realtime watcher keeps closed 1m opens so the router can measure the 15-minute move."""
+
+    def _watcher(self):
+        try:
+            from realtime_ws import RealtimeKlineWatcher
+        except ModuleNotFoundError:
+            from apps.market_monitor.backend.realtime_ws import RealtimeKlineWatcher
+        watcher = RealtimeKlineWatcher.__new__(RealtimeKlineWatcher)
+        watcher._realtime_1m_open_history = {}
+        return watcher
+
+    def test_reference_is_the_open_fifteen_minutes_before_the_current_minute(self) -> None:
+        watcher = self._watcher()
+        base = 1_765_000_000_000 - 1_765_000_000_000 % 60000
+        for i in range(25):
+            watcher._update_realtime_1m_open_history(
+                symbol="AAAUSDT", candle_start_ms=base + i * 60000, open_price=1.0 + i, is_closed=True)
+        self.assertEqual(len(watcher._realtime_1m_open_history["AAAUSDT"]), 20)
+        # Current minute is base+24m (+30s into it): reference candle starts at base+9m.
+        self.assertEqual(watcher._ref_price_15m("AAAUSDT", now_ms=base + 24 * 60000 + 30000), 10.0)
+        # Live (unclosed) candles and repeats are ignored.
+        watcher._update_realtime_1m_open_history(
+            symbol="AAAUSDT", candle_start_ms=base + 25 * 60000, open_price=99.0, is_closed=False)
+        self.assertEqual(watcher._realtime_1m_open_history["AAAUSDT"][-1][1], 25.0)
+
+    def test_no_reference_without_history_or_after_a_long_gap(self) -> None:
+        watcher = self._watcher()
+        self.assertIsNone(watcher._ref_price_15m("AAAUSDT", now_ms=1_765_000_000_000))
+        base = 1_765_000_000_000 - 1_765_000_000_000 % 60000
+        watcher._update_realtime_1m_open_history(
+            symbol="AAAUSDT", candle_start_ms=base, open_price=1.0, is_closed=True)
+        self.assertIsNone(watcher._ref_price_15m("AAAUSDT", now_ms=base + 40 * 60000))
+        # Too recent: the only candle is newer than the 15-minute target.
+        self.assertIsNone(watcher._ref_price_15m("AAAUSDT", now_ms=base + 5 * 60000))
+
+
+class HeldPushBurstTests(unittest.IsolatedAsyncioTestCase):
+    async def test_muted_direction_still_produces_one_digest_listing_every_coin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            notifier = SimpleNamespace(notify_text=AsyncMock(return_value=True))
+            router = PushRouter({"enabled": True, "runtime_dir": tmp, "muted_directions": ["down"], "burst": {
+                "enabled": True, "min_coins": 3, "window_sec": 60, "quiet_sec": 0.05, "max_hold_sec": 0.2}})
+            router.notifier = notifier
+            router.feature_provider = lambda symbol, direction: {"qv24": 1e7}
+            routes = [router.route_discovery(_row(f"C{i}USDT", "down", triggers=("T1",), runup=-6.0)) for i in range(4)]
+            self.assertFalse(any(r.send for r in routes))
+            self.assertEqual(routes[0].reason, "direction_muted:t1_ring")
+            self.assertEqual(routes[2].reason, "market_burst:direction_muted:t1_ring")
+            await asyncio.sleep(0.4)
+            self.assertEqual(notifier.notify_text.await_count, 1)
+            message = notifier.notify_text.await_args.args[0]
+            # The two coins held back before the burst started are listed too.
+            self.assertIn("市场集体急跌 | 4 个币同时异动", message)
+            self.assertIn("• C0 |", message)
+
+    async def test_held_pushes_below_the_burst_threshold_send_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            notifier = SimpleNamespace(notify_text=AsyncMock(return_value=True))
+            router = PushRouter({"enabled": True, "runtime_dir": tmp, "muted_directions": ["down"], "burst": {
+                "enabled": True, "min_coins": 3, "window_sec": 60, "quiet_sec": 0.05, "max_hold_sec": 0.2}})
+            router.notifier = notifier
+            for i in range(2):
+                router.route_discovery(_row(f"C{i}USDT", "down", triggers=("T1",)))
+            await asyncio.sleep(0.3)
+            self.assertEqual(notifier.notify_text.await_count, 0)
 
 
 if __name__ == "__main__":

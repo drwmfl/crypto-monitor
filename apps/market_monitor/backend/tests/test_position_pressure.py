@@ -569,34 +569,29 @@ class ShadowCompatibilityTests(unittest.TestCase):
             self.assertEqual(summary["coverage_pct"]["liquidation_v2"], 50.0)
             self.assertEqual(summary["review_gate"]["status"], "READY_FOR_REVIEW")
 
-    def test_production_config_is_display_only(self) -> None:
+    def test_production_config_turns_position_pressure_off(self) -> None:
+        # 2026-12 backtest: position pressure, smart money and liquidation history never reached a decision
+        # and showed no edge, so they are no longer collected.
         backend_root = Path(__file__).resolve().parents[1]
         config_path = backend_root / "config" / "config.json"
         if not config_path.exists():
             config_path = backend_root.parent / "config" / "config.json"
         config = load_config(str(config_path))
         strategy = config["alert_strategy"]
-        pressure = strategy["confirmation_factors"]["position_pressure"]
-        micro = strategy["confirmation_factors"]["binance"]["microstructure"]
-        self.assertTrue(strategy["position_pressure_shadow_enabled"])
+        factors = strategy["confirmation_factors"]
+        pressure = factors["position_pressure"]
+        micro = factors["binance"]["microstructure"]
+        self.assertFalse(strategy["position_pressure_shadow_enabled"])
         self.assertFalse(strategy["position_pressure_risk_enabled"])
         self.assertFalse(strategy["position_pressure_confirmation_enabled"])
-        self.assertEqual(
-            strategy["position_pressure_policy_version"],
-            "position-pressure-v2-display-risk-holdout",
-        )
-        self.assertEqual(pressure["policy_version"], "position-pressure-v2-display-risk-holdout")
-        self.assertEqual(pressure["phase"], "display")
-        self.assertTrue(pressure["display_enabled"])
-        self.assertEqual(
-            pressure["display_states"],
-            ["active_squeeze", "exhaustion", "position_control"],
-        )
+        self.assertFalse(pressure["enabled"])
+        self.assertFalse(pressure["display_enabled"])
         self.assertFalse(pressure["risk_enabled"])
         self.assertFalse(pressure["confirmation_enabled"])
-        self.assertTrue(micro["global_liquidation_enabled"])
+        self.assertFalse(factors["smart_money"]["enabled"])
+        self.assertFalse(micro["liquidation_history"]["enabled"])
         self.assertFalse(micro["liquidation_decision_enabled"])
-        self.assertFalse(strategy["confirmation_factors"]["binance"]["fetch_liquidations"])
+        self.assertFalse(factors["binance"]["fetch_liquidations"])
 
 
 if __name__ == "__main__":

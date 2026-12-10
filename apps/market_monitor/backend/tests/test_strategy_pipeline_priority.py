@@ -319,7 +319,7 @@ class StrategyPipelinePriorityTests(unittest.IsolatedAsyncioTestCase):
         message = notifier.notify_text.await_args.args[0]
         self.assertIn("**🔎 异动发现 | MET", message)
         self.assertIn("📈 近30分钟 +21.60% | 1分钟 +8.20%", message)
-        self.assertIn("🧭 触发：1分钟急拉（幅度过大，未等确认）", message)
+        self.assertIn("🧭 触发：1分钟急拉\n", message)
         self.assertNotIn("📊 OI：", message)
         self.assertEqual(pipeline.event_deduper.sent, [("METUSDT", "strong_direct_alert")])
         self.assertEqual(pipeline.policy.sent, [("METUSDT", "strong_direct_alert")])

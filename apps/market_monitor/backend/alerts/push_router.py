@@ -28,6 +28,22 @@ DEFAULT_PUSH_ROUTER: Dict[str, Any] = {
     "blocked_instrument_types": [],
     # Silent pushes are delivered as a single line instead of the full card.
     "silent_compact": False,
+    # False: a push routed as silent is not delivered at all (still recorded, still counted for the burst digest).
+    "deliver_silent": True,
+    # Directions whose single pushes are not delivered. Their signals still count toward the market burst digest,
+    # so a market-wide move in a muted direction is reported as one message.
+    "muted_directions": [],
+    # Single pushes per coin per local day (both directions, both strategies); 0 = no cap. Digests do not count.
+    "daily_cap_per_coin": 0,
+    "timezone_offset_hours": 8,
+    # Chasing filter: a signal whose price already moved more than max_move_pct in its direction over the last
+    # 15 minutes (reference price from the feature provider as ref_price_15m) is not pushed. The move is always
+    # recorded as move15_pct; with shadow_only the verdict is only recorded (chase_over_limit), not applied.
+    "chase_filter": {
+        "enabled": False,
+        "shadow_only": True,
+        "max_move_pct": {"up": 0.0, "down": 0.0},
+    },
     # Inside an active thread, a signal whose price moved min_move_pct beyond the last delivered push
     # rings again instead of being dropped, so an accelerating move is not silenced for a full thread.
     "escalation": {
@@ -67,6 +83,7 @@ DEFAULT_PUSH_ROUTER: Dict[str, Any] = {
             "t2_low_min_vol5x": 2.0,
             "t2_low_ring_vol5x": 3.0,
             "t2_high_min_qv24": 0.0,
+            "t2_high_mode": "silent",
             "upgrade_mode": "silent",
         },
         "down": {
@@ -77,6 +94,7 @@ DEFAULT_PUSH_ROUTER: Dict[str, Any] = {
             "t2_low_min_vol5x": 0.0,
             "t2_low_ring_vol5x": 0.0,
             "t2_high_min_qv24": 5_000_000.0,
+            "t2_high_mode": "silent",
             "upgrade_mode": "silent",
         },
     },
@@ -133,6 +151,8 @@ class Route:
     move_pct: Optional[float] = None
     escalation_pct: Optional[float] = None
     base_reason: str = ""
+    # (coin, local day) this push was counted against for the daily cap; undone by release().
+    day_key: Optional[Tuple[str, str]] = None
 
 
 class PushRouter:
@@ -155,6 +175,17 @@ class PushRouter:
         self.discovery = merged.get("discovery") if isinstance(merged.get("discovery"), dict) else {}
         self.ring_overrides_silent = _parse_bool(merged.get("ring_overrides_silent_thread"), True)
         self.silent_compact = _parse_bool(merged.get("silent_compact"), False)
+        self.deliver_silent = _parse_bool(merged.get("deliver_silent"), True)
+        self.muted_directions = {
+            str(item).strip().lower() for item in _as_list(merged.get("muted_directions")) if str(item).strip()
+        }
+        self.daily_cap = max(0, int(_to_float(merged.get("daily_cap_per_coin"), 0)))
+        self.tz_offset_sec = _to_float(merged.get("timezone_offset_hours"), 8.0) * 3600.0
+        chase = merged.get("chase_filter") if isinstance(merged.get("chase_filter"), dict) else {}
+        self.chase_enabled = _parse_bool(chase.get("enabled"), False)
+        self.chase_shadow_only = _parse_bool(chase.get("shadow_only"), True)
+        max_move = chase.get("max_move_pct") if isinstance(chase.get("max_move_pct"), dict) else {}
+        self.chase_max_move = {d: max(0.0, _to_float(max_move.get(d), 0.0)) for d in ("up", "down")}
         self.blocked_instruments = {
             str(item).strip().lower() for item in _as_list(merged.get("blocked_instrument_types")) if str(item).strip()
         }
@@ -182,8 +213,11 @@ class PushRouter:
         self._threads: Dict[Tuple[str, str], Tuple[float, bool, float]] = {}
         self._burst_recent: Dict[str, List[Tuple[float, str]]] = {}
         self._burst_pending: Dict[str, List[Tuple[float, Route]]] = {}
+        self._burst_held: Dict[str, List[Tuple[float, Route]]] = {}
         self._burst_tasks: Dict[str, asyncio.Task] = {}
         self._signals: Dict[Tuple[str, str], List[Tuple[float, str]]] = {}
+        # (coin, local day) -> single pushes claimed that day
+        self._daily_counts: Dict[Tuple[str, str], int] = {}
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "PushRouter":
@@ -302,10 +336,15 @@ class PushRouter:
                     send, silent, reason = True, True, "t2_low_silent"
         else:
             min_qv = _to_float(rules.get("t2_high_min_qv24"), 0.0)
+            mode = str(rules.get("t2_high_mode") or "silent").lower()
             if min_qv > 0 and qv24 is not None and qv24 < min_qv:
                 reason = "t2_high_low_liquidity"
-            else:
+            elif mode == "ring":
+                send, reason = True, "t2_high_ring"
+            elif mode == "silent":
                 send, silent, reason = True, True, "t2_high_silent"
+            else:
+                reason = "t2_high_dropped"
         return self._finish_route(symbol, direction, "discovery", family, label, features, send, silent, reason)
 
     def release(self, route: Route) -> None:
@@ -314,6 +353,13 @@ class PushRouter:
         claim = self._threads.get(key)
         if route.claimed_at and claim is not None and claim[0] == route.claimed_at:
             self._threads.pop(key, None)
+        if route.day_key is not None:
+            count = self._daily_counts.get(route.day_key, 0)
+            if count > 1:
+                self._daily_counts[route.day_key] = count - 1
+            else:
+                self._daily_counts.pop(route.day_key, None)
+            route.day_key = None
 
     def decorate(self, message: str, route: Route) -> str:
         if route.silent and self.silent_compact:
@@ -327,6 +373,10 @@ class PushRouter:
         speed = route.features.get("speed_min")
         if speed is not None:
             parts.append(f"起涨{int(speed)}分钟" if route.direction == "up" else f"起跌{int(speed)}分钟")
+        move15 = route.features.get("move15_pct")
+        if move15 is not None:
+            signed = move15 if route.direction == "up" else -move15
+            parts.append(f"15分钟 {signed:+.1f}%")
         vol5x = route.features.get("vol5x")
         if vol5x is not None:
             parts.append(f"5分钟量 {vol5x:.1f}倍")
@@ -399,6 +449,7 @@ class PushRouter:
             base_reason=reason,
         )
         price = _to_float(features.get("price"), 0.0)
+        self._annotate_move(route, price)
         last = self._threads.get(key)
         active = last is not None and now - last[0] < self.thread_sec
         blocked = send and active and not (self.ring_overrides_silent and last[1] and not silent)
@@ -408,6 +459,15 @@ class PushRouter:
                 send, blocked = True, False
                 route.send, route.silent, route.reason = True, False, "escalation_ring"
                 route.escalation_pct = escalation
+        # Policy filters on a push the type rules would deliver. A push held back here is not sent on its own,
+        # but still counts toward the market burst digest.
+        held = self._policy_block(route) if send else None
+        if held is None and send and not blocked and self._daily_cap_reached(symbol, now):
+            held = "daily_cap"
+        if held is not None:
+            send = False
+            route.send = False
+            route.reason = f"{held}:{route.reason}"
         if send:
             if blocked:
                 route.send = False
@@ -419,8 +479,53 @@ class PushRouter:
                     # The thread stays claimed: the coin is reported through the digest.
                     route.send = False
                     route.reason = f"market_burst:{reason}"
+                else:
+                    self._count_daily(route, now)
+        elif held is not None and not active:
+            if self._absorb_into_burst(route, now, held=True):
+                self._threads[key] = (now, route.silent, price)
+                route.claimed_at = now
+                route.reason = f"market_burst:{route.reason}"
         self._record(route, now)
         return route
+
+    def _annotate_move(self, route: Route, price: float) -> None:
+        """Move in the signal direction since the reference price the feature provider gave (15 minutes ago)."""
+        ref = _to_float(route.features.pop("ref_price_15m", None), 0.0)
+        if price <= 0 or ref <= 0:
+            return
+        move = (price / ref - 1) * 100 if route.direction == "up" else (1 - price / ref) * 100
+        route.features["move15_pct"] = round(move, 2)
+        limit = self.chase_max_move.get(route.direction, 0.0)
+        if self.chase_enabled and limit > 0 and move > limit:
+            route.features["chase_over_limit"] = True
+
+    def _policy_block(self, route: Route) -> Optional[str]:
+        if route.features.get("chase_over_limit") and not self.chase_shadow_only:
+            return "chase_filtered"
+        if route.direction in self.muted_directions:
+            return "direction_muted"
+        if route.silent and not self.deliver_silent:
+            return "silent_suppressed"
+        return None
+
+    def _local_day(self, now: float) -> str:
+        return datetime.fromtimestamp(now + self.tz_offset_sec, timezone.utc).strftime("%Y-%m-%d")
+
+    def _daily_cap_reached(self, symbol: str, now: float) -> bool:
+        if self.daily_cap <= 0:
+            return False
+        return self._daily_counts.get((symbol, self._local_day(now)), 0) >= self.daily_cap
+
+    def _count_daily(self, route: Route, now: float) -> None:
+        if self.daily_cap <= 0:
+            return
+        day = self._local_day(now)
+        if len(self._daily_counts) > 5000:
+            for stale in [k for k in self._daily_counts if k[1] != day]:
+                self._daily_counts.pop(stale, None)
+        route.day_key = (route.symbol, day)
+        self._daily_counts[route.day_key] = self._daily_counts.get(route.day_key, 0) + 1
 
     def _escalation_pct(self, direction: str, price: float, last_price: float) -> Optional[float]:
         if not self.escalation_enabled or direction not in self.escalation_directions or price <= 0 or last_price <= 0:
@@ -428,20 +533,38 @@ class PushRouter:
         move = (price / last_price - 1) * 100 if direction == "up" else (1 - price / last_price) * 100
         return move if move >= self.escalation_min_pct else None
 
-    def _absorb_into_burst(self, route: Route, now: float) -> bool:
+    def _absorb_into_burst(self, route: Route, now: float, *, held: bool = False) -> bool:
+        """Count a push toward the market burst; True when it is taken into the digest.
+
+        held: the push is not delivered on its own (muted direction, silent, capped, chasing). Such pushes are
+        remembered for one burst window, so a digest that starts later still lists them.
+        """
         if not self.burst_enabled or self.notifier is None or not hasattr(self.notifier, "notify_text"):
             return False
         direction = route.direction
         recent = [(ts, sym) for ts, sym in self._burst_recent.get(direction, []) if now - ts <= self.burst_window_sec]
         recent.append((now, route.symbol))
         self._burst_recent[direction] = recent
+        held_recent = [(ts, r) for ts, r in self._burst_held.get(direction, []) if now - ts <= self.burst_window_sec]
         if len({sym for _, sym in recent}) < self.burst_min_coins:
+            if held:
+                held_recent.append((now, route))
+            self._burst_held[direction] = held_recent
             return False
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            self._burst_held[direction] = held_recent
             return False
-        self._burst_pending.setdefault(direction, []).append((now, route))
+        pending = self._burst_pending.setdefault(direction, [])
+        if not pending and held_recent:
+            # The burst starts now: list the coins held back earlier in the window as well.
+            pending.extend(held_recent)
+            for _, earlier in held_recent:
+                if earlier.symbol != route.symbol:
+                    self._threads[(earlier.symbol, direction)] = (now, earlier.silent, 0.0)
+        self._burst_held[direction] = []
+        pending.append((now, route))
         if direction not in self._burst_tasks:
             self._burst_tasks[direction] = loop.create_task(self._flush_burst(direction), name=f"push_burst_{direction}")
         return True

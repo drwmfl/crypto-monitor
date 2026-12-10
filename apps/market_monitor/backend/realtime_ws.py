@@ -50,6 +50,9 @@ WINDOW_MS = {
 }
 AGGREGATABLE_WINDOWS = {"5m", "15m", "30m", "1h"}
 RUNUP_LOOKBACK_MINUTES = 60
+# Push router chase filter: move over the last 15 minutes; keep a few spare candles for stream gaps.
+MOVE_REF_MINUTES = 15
+MOVE_REF_KEEP_MINUTES = 20
 
 
 class RealtimeDataStalled(RuntimeError):
@@ -161,6 +164,8 @@ class RealtimeKlineWatcher:
         self._fast_check_state: Dict[str, int] = {}
         self._realtime_1m_volume_history: Dict[str, List[float]] = {}
         self._realtime_1m_range_history: Dict[str, List[Tuple[int, float, float]]] = {}
+        # Closed 1m candle opens (start ms, open) for the push router's 15-minute move.
+        self._realtime_1m_open_history: Dict[str, List[Tuple[int, float]]] = {}
         self._realtime_1m_range_extremes: Dict[str, Tuple[int, float, float, int]] = {}
         self._realtime_1m_last_closed_start: Dict[str, int] = {}
         self.discovery = DiscoveryEngine.from_config(config.raw)
@@ -619,6 +624,12 @@ class RealtimeKlineWatcher:
                 low_price=low_price,
                 is_closed=is_closed,
             )
+            self._update_realtime_1m_open_history(
+                symbol=symbol,
+                candle_start_ms=candle_start_ms,
+                open_price=open_price,
+                is_closed=is_closed,
+            )
             if self.local_agg_enabled and is_closed:
                 self._schedule_closed_1m_aggregation(
                     symbol=symbol,
@@ -763,6 +774,40 @@ class RealtimeKlineWatcher:
             len(history),
         )
 
+    def _update_realtime_1m_open_history(
+        self,
+        *,
+        symbol: str,
+        candle_start_ms: int,
+        open_price: float,
+        is_closed: bool,
+    ) -> None:
+        if not is_closed or candle_start_ms <= 0 or open_price <= 0:
+            return
+        open_history = getattr(self, "_realtime_1m_open_history", None)
+        if open_history is None:
+            open_history = {}
+            self._realtime_1m_open_history = open_history
+        history = open_history.setdefault(symbol, [])
+        if history and history[-1][0] >= candle_start_ms:
+            return
+        history.append((int(candle_start_ms), float(open_price)))
+        if len(history) > MOVE_REF_KEEP_MINUTES:
+            del history[:-MOVE_REF_KEEP_MINUTES]
+
+    def _ref_price_15m(self, symbol: str, now_ms: Optional[int] = None) -> Optional[float]:
+        """Open of the 1m candle that started 15 minutes before the current minute, if it was seen."""
+        history = getattr(self, "_realtime_1m_open_history", {}).get(symbol) or []
+        if not history:
+            return None
+        now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        target = now_ms - now_ms % 60000 - MOVE_REF_MINUTES * 60000
+        for start, open_price in reversed(history):
+            if start <= target:
+                # Accept a candle up to two minutes older than the target (missed stream updates).
+                return open_price if target - start <= 120000 else None
+        return None
+
     def _closed_range_extremes(self, symbol: str) -> Tuple[Optional[float], Optional[float], int]:
         history = getattr(self, "_realtime_1m_range_history", {}).get(symbol) or []
         if not history:
@@ -862,6 +907,10 @@ class RealtimeKlineWatcher:
         quote_volume = getattr(getattr(self, "feed", None), "symbol_quote_volume", None) or {}
         if quote_volume.get(symbol):
             features["qv24"] = float(quote_volume[symbol])
+        ref_price = self._ref_price_15m(symbol)
+        if ref_price:
+            # The router turns this into move15_pct against the push price.
+            features["ref_price_15m"] = ref_price
         return features
 
     def _realtime_1m_rvol(self, symbol: str, volume: float) -> Optional[float]:

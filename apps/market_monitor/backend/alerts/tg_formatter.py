@@ -56,14 +56,13 @@ def format_strategy_alert(
     title_badge = f" | {badge}" if badge else ""
     lines = [f"**{alert_icon} {alert_label} | {token_name}（触发{trigger_count}次）{title_badge}**"]
     if decision.alert_type == "strong_direct_alert":
-        # Same trigger as the discovery engine's 1-minute spike, so it is shown as the same card;
-        # what this pipeline adds is the factor confirmation.
+        # Same trigger as the discovery engine's 1-minute spike, so it is shown as the same card.
+        # Factor confirmation is not advertised: the 2026-12 backtest found it carries no edge.
         lines.extend(
             _spike_lines(
                 latest,
                 direction=direction,
                 window=str(latest.get("window") or windows or "N/A"),
-                confirmed=decision.reason != UNCONFIRMED_FAST_REASON,
             )
         )
     else:
@@ -79,9 +78,11 @@ def format_strategy_alert(
         runup_line = _runup_line(latest)
         if runup_line:
             lines.append(runup_line)
-    oi_line = _oi_summary_line(derivatives)
-    if oi_line:
-        lines.append(oi_line)
+    if decision.alert_type != "strong_direct_alert":
+        # The OI regime is computed on notional OI, which moves with price; it is kept off the spike card.
+        oi_line = _oi_summary_line(derivatives)
+        if oi_line:
+            lines.append(oi_line)
     if decision.alert_type == "actionable_alert":
         confirmation_line = _actionable_confirmation_line(candidate)
         if confirmation_line:
@@ -137,7 +138,7 @@ def _market_line(
     return f"{icon} 异动：{window}{direction} {change} | RVOL {rvol} | 现价 {price}"
 
 
-def _spike_lines(latest: Dict[str, Any], *, direction: str, window: str, confirmed: bool) -> list[str]:
+def _spike_lines(latest: Dict[str, Any], *, direction: str, window: str) -> list[str]:
     icon = {"上涨": "📈", "下跌": "📉"}.get(direction, "📊")
     span = {"1m": "1分钟", "5m": "5分钟", "15m": "15分钟"}.get(window, window)
     parts: list[str] = []
@@ -150,7 +151,7 @@ def _spike_lines(latest: Dict[str, Any], *, direction: str, window: str, confirm
     if rvol != "N/A":
         parts.append(f"RVOL {rvol}")
     move = {"上涨": "急拉", "下跌": "急跌"}.get(direction, "急变")
-    trigger = f"🧭 触发：{span}{move}" + (" + 多因子确认" if confirmed else "（幅度过大，未等确认）")
+    trigger = f"🧭 触发：{span}{move}"
     price = _safe_optional_float(latest.get("price"))
     price_text = f"{price:.8f}".rstrip("0").rstrip(".") if price and price > 0 else "N/A"
     return [f"{icon} " + " | ".join(parts), trigger, f"💵 现价 {price_text}"]

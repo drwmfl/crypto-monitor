@@ -127,13 +127,17 @@ class StrategyTemplateIconTests(unittest.TestCase):
                 )
                 lines = message.splitlines()
                 self.assertTrue(lines[0].startswith(title_prefix))
-                for prefix in ("📊 OI：", "⚖️ 仓位：", "🧲 收筹："):
+                for prefix in ("⚖️ 仓位：", "🧲 收筹："):
                     self.assertTrue(any(line.startswith(prefix) for line in lines), prefix)
+                # The notional-OI regime is not shown on the spike card.
+                self.assertEqual(
+                    any(line.startswith("📊 OI：") for line in lines), alert_type != "strong_direct_alert"
+                )
                 self.assertTrue(lines[-1].startswith("🔗 https://www.binance.com/futures/"))
                 if alert_type == "strong_direct_alert":
-                    # Shown as the discovery engine's spike card, plus the factor confirmation.
+                    # Shown as the discovery engine's spike card; factor confirmation is not advertised.
                     self.assertEqual(lines[1], "📈 1分钟 +4.17% | RVOL 7.20x")
-                    self.assertEqual(lines[2], "🧭 触发：1分钟急拉 + 多因子确认")
+                    self.assertEqual(lines[2], "🧭 触发：1分钟急拉")
                     self.assertEqual(lines[3], "💵 现价 0.07239")
                 else:
                     self.assertTrue(lines[1].startswith("📈 异动："))
@@ -207,9 +211,9 @@ class StrategyTemplateIconTests(unittest.TestCase):
         lines = message.splitlines()
         self.assertTrue(lines[0].startswith("**🔎 异动发现 |"))
         self.assertTrue(lines[1].startswith("📉 1分钟 -7.60%"))
-        self.assertEqual(lines[2], "🧭 触发：1分钟急跌 + 多因子确认")
+        self.assertEqual(lines[2], "🧭 触发：1分钟急跌")
 
-    def test_unconfirmed_fast_alert_says_so_in_the_trigger_line(self) -> None:
+    def test_fast_alert_uses_the_same_trigger_line(self) -> None:
         candidate = self._candidate()
         candidate.latest_features.update({"runup_pct": 21.6, "runup_minutes": 30})
 
@@ -220,7 +224,7 @@ class StrategyTemplateIconTests(unittest.TestCase):
 
         lines = message.splitlines()
         self.assertEqual(lines[1], "📈 近30分钟 +21.60% | 1分钟 +4.17% | RVOL 7.20x")
-        self.assertEqual(lines[2], "🧭 触发：1分钟急拉（幅度过大，未等确认）")
+        self.assertEqual(lines[2], "🧭 触发：1分钟急拉")
 
     def test_verbose_optional_lines_keep_semantic_icons(self) -> None:
         message = format_strategy_alert(

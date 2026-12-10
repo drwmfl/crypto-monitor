@@ -300,7 +300,8 @@ class RecorderAndCompatibilityTests(unittest.TestCase):
             self.assertEqual(before_score, score_candidate(candidate))
             self.assertEqual(before_risk, score_risk(candidate))
 
-    def test_production_config_enables_shadow_only(self) -> None:
+    def test_production_config_turns_derivatives_shadow_off(self) -> None:
+        # 2026-12 backtest: basis/funding shadow factors carried no edge, so collection is off.
         backend_root = Path(__file__).resolve().parents[1]
         path = backend_root / "config" / "config.json"
         if not path.exists():
@@ -308,19 +309,18 @@ class RecorderAndCompatibilityTests(unittest.TestCase):
         config = load_config(str(path))
         strategy = config["alert_strategy"]
         data_feed = config["data_feed"]
-        self.assertTrue(strategy["derivatives_shadow_enabled"])
-        self.assertTrue(strategy["confirmation_factors"]["binance"]["fetch_basis_history"])
+        binance = strategy["confirmation_factors"]["binance"]
+        self.assertFalse(strategy["derivatives_shadow_enabled"])
+        self.assertFalse(binance["fetch_basis_history"])
+        self.assertFalse(binance["derivatives_history"]["enabled"])
+        self.assertTrue(binance["fetch_open_interest"])
         self.assertEqual(strategy["actionable_policy_version"], "edge3-shadow-v1")
         self.assertEqual(data_feed["ws_realtime_ping_timeout_sec"], 0.0)
         self.assertEqual(data_feed["ws_realtime_processing_concurrency"], 8)
         self.assertEqual(data_feed["ws_realtime_max_pending_evaluations"], 128)
         position_pressure = strategy["confirmation_factors"]["position_pressure"]
-        self.assertEqual(position_pressure["phase"], "display")
-        self.assertTrue(position_pressure["display_enabled"])
-        self.assertEqual(
-            position_pressure["display_states"],
-            ["active_squeeze", "exhaustion", "position_control"],
-        )
+        self.assertFalse(position_pressure["enabled"])
+        self.assertFalse(position_pressure["display_enabled"])
         self.assertFalse(position_pressure["risk_enabled"])
         self.assertFalse(position_pressure["confirmation_enabled"])
 
